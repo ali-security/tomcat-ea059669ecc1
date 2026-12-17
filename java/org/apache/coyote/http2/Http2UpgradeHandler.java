@@ -39,7 +39,6 @@ import org.apache.coyote.Adapter;
 import org.apache.coyote.ProtocolException;
 import org.apache.coyote.Request;
 import org.apache.coyote.http11.upgrade.InternalHttpUpgradeHandler;
-import org.apache.coyote.http2.HpackDecoder.HeaderEmitter;
 import org.apache.coyote.http2.HpackEncoder.State;
 import org.apache.coyote.http2.Http2Parser.Input;
 import org.apache.coyote.http2.Http2Parser.Output;
@@ -946,8 +945,10 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
                     allocation = stream.getConnectionAllocationMade();
                     stream.setConnectionAllocationMade(0);
                 } else if (windowSize < 1) {
-                    // Has this stream been granted an allocation
-                    if (stream.getConnectionAllocationMade() == 0) {
+                    // Has this stream been granted an allocation and is it
+                    // already in the backlog
+                    if (stream.getConnectionAllocationMade() == 0 &&
+                            stream.getConnectionAllocationRequested() == 0) {
                         stream.setConnectionAllocationRequested(reservation);
                         backLogSize += reservation;
                         backLogStreams.add(stream);
@@ -998,8 +999,15 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
                             // stream is closing
                             stream.doStreamCancel(msg, error);
                         } else {
-                            allocation = stream.getConnectionAllocationMade();
-                            stream.setConnectionAllocationMade(0);
+                            // Don't consume the allocation if the stream can
+                            // no longer use it.
+                            if (stream.canWrite()) {
+                                allocation = stream.getConnectionAllocationMade();
+                                stream.setConnectionAllocationMade(0);
+                            } else {
+                                stream.doStreamCancel(sm.getString("stream.clientCancel"),
+                                        Http2Error.STREAM_CLOSED);
+                            }
                         }
                     } catch (InterruptedException e) {
                         throw new IOException(sm.getString("upgradeHandler.windowSizeReservationInterrupted",
@@ -1043,7 +1051,11 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
                 if (this == stream) {
                     continue;
                 }
-                ((Stream) stream).notifyConnection();
+                // Nor on a stream that has been replaced, which may be included
+                // in the backlog as a parent. Skip it if it appears here.
+                if (stream instanceof Stream) {
+                    ((Stream) stream).notifyConnection();
+                }
             }
         }
     }
@@ -1676,33 +1688,38 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
 
 
     @Override
-    public HeaderEmitter headersStart(int streamId, boolean headersEndStream) throws Http2Exception, IOException {
+    public void headersStart(int streamId, boolean headersEndStream) throws Http2Exception, IOException {
 
         // Check the pause state before processing headers since the pause state
         // determines if a new stream is created or if this stream is ignored.
         checkPauseState();
 
-        if (connectionState.get().isNewStreamAllowed()) {
-            Stream stream = getStream(streamId, false);
-            if (stream == null) {
-                stream = createRemoteStream(streamId);
-                activeRemoteStreamCount.incrementAndGet();
+        getHpackDecoder().getStreamEmitterLock().lock();
+        try {
+            if (connectionState.get().isNewStreamAllowed()) {
+                Stream stream = getStream(streamId, false);
+                if (stream == null) {
+                    stream = createRemoteStream(streamId);
+                    activeRemoteStreamCount.incrementAndGet();
+                }
+                if (streamId < maxActiveRemoteStreamId) {
+                    throw new ConnectionException(sm.getString("upgradeHandler.stream.old", Integer.valueOf(streamId),
+                            Integer.valueOf(maxActiveRemoteStreamId)), Http2Error.PROTOCOL_ERROR);
+                }
+                stream.checkState(FrameType.HEADERS);
+                stream.receivedStartOfHeaders(headersEndStream);
+                closeIdleStreams(streamId);
+                getHpackDecoder().setHeaderEmitter(stream);
+            } else {
+                if (log.isDebugEnabled()) {
+                    log.debug(sm.getString("upgradeHandler.noNewStreams", connectionId, Integer.toString(streamId)));
+                }
+                reduceOverheadCount(FrameType.HEADERS);
+                // Stateless so a static can be used to save on GC
+                getHpackDecoder().setHeaderEmitter(HEADER_SINK);
             }
-            if (streamId < maxActiveRemoteStreamId) {
-                throw new ConnectionException(sm.getString("upgradeHandler.stream.old", Integer.valueOf(streamId),
-                        Integer.valueOf(maxActiveRemoteStreamId)), Http2Error.PROTOCOL_ERROR);
-            }
-            stream.checkState(FrameType.HEADERS);
-            stream.receivedStartOfHeaders(headersEndStream);
-            closeIdleStreams(streamId);
-            return stream;
-        } else {
-            if (log.isDebugEnabled()) {
-                log.debug(sm.getString("upgradeHandler.noNewStreams", connectionId, Integer.toString(streamId)));
-            }
-            reduceOverheadCount(FrameType.HEADERS);
-            // Stateless so a static can be used to save on GC
-            return HEADER_SINK;
+        } finally {
+            getHpackDecoder().getStreamEmitterLock().unlock();
         }
     }
 
@@ -1941,18 +1958,82 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
 
 
     void replaceStream(AbstractNonZeroStream original, AbstractNonZeroStream replacement) {
-        synchronized (priorityTreeLock) {
-            AbstractNonZeroStream current = streams.get(original.getIdentifier());
-            // Might already have been recycled or removed from the priority
-            // tree entirely. Only replace it if the full stream is still in the
-            // priority tree.
-            if (current instanceof Stream) {
-                streams.put(original.getIdentifier(), replacement);
-                original.replaceStream(replacement);
+        // Taken before priorityTreeLock, the same order as headersStart(), so
+        // the swap cannot interleave with the parser selecting or using the
+        // header emitter
+        HpackDecoder decoder = getHpackDecoder();
+        decoder.getStreamEmitterLock().lock();
+        try {
+            synchronized (priorityTreeLock) {
+                AbstractNonZeroStream current = streams.get(original.getIdentifier());
+                // Might already have been recycled or removed from the priority
+                // tree entirely. Only replace it if the full stream is still in the
+                // priority tree.
+                if (current instanceof Stream) {
+                    streams.put(original.getIdentifier(), replacement);
+                    original.replaceStream(replacement);
+                }
+                if (original instanceof Stream) {
+                    decoder.compareAndSetHeaderEmitter((Stream) original, HEADER_SINK);
+                }
+            }
+        } finally {
+            decoder.getStreamEmitterLock().unlock();
+        }
+
+        int made;
+        // Same lock order as reserveWindowSize()
+        synchronized (original) {
+            synchronized (this) {
+                /*
+                 * If the stream being replaced is still in the backlog (usually
+                 * because it has been reset) remove the stream from the backlog
+                 * along with its allocation request
+                 */
+                if (backLogStreams.remove(original)) {
+                    // Remove unallocated request from the backlog
+                    backLogSize -= original.getConnectionAllocationRequested();
+                    // Not strictly necessary, but set for consistency
+                    original.setConnectionAllocationRequested(0);
+                    /*
+                     * The replacement has taken the place of the stream in the
+                     * priority tree, including its children. Add it to the
+                     * backlog as a parent so that any of those children that
+                     * are in the backlog can still be reached when allocating.
+                     */
+                    if (!replacement.getChildStreams().isEmpty()) {
+                        backLogStreams.add(replacement);
+                    }
+                }
+                made = original.getConnectionAllocationMade();
+                // Not strictly necessary, but set for consistency
+                original.setConnectionAllocationMade(0);
+            }
+        }
+
+        /*
+         * If the stream had received an allocation but not used it, return that
+         * allocation to the connection window.
+         */
+        if (made > 0) {
+            try {
+                incrementWindowSize(made);
+            } catch (Http2Exception e) {
+                /*
+                 * Should not happen in normal usage. The exception only occurs
+                 * if the Window size is increased beyond 2^31-1. If a client
+                 * tries hard enough, it will be able to break its own
+                 * connection.
+                 */
+                throw new IllegalStateException(e);
             }
         }
     }
 
+
+    String getSniHostName() {
+        return socketWrapper.getSniHostName();
+    }
 
     protected class PingManager {
 
