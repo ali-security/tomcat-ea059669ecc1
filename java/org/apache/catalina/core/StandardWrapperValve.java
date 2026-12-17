@@ -175,7 +175,13 @@ final class StandardWrapperValve extends ValveBase {
                         sm.getString("standardWrapper.serviceException", wrapper.getName(), context.getName()), e);
             }
             throwable = e;
-            exception(request, response, e);
+            if (response.isError() && response.getStatus() >= HttpServletResponse.SC_BAD_REQUEST) {
+                // The failure has already been reported (e.g. as a 400 because the request body could not be read).
+                // Retain that status rather than replacing it with a less accurate one.
+                exception(request, response, e, response.getStatus());
+            } else {
+                exception(request, response, e);
+            }
         } catch (IOException e) {
             container.getLogger()
                     .error(sm.getString("standardWrapper.serviceException", wrapper.getName(), context.getName()), e);
@@ -272,8 +278,12 @@ final class StandardWrapperValve extends ValveBase {
      * @param exception The exception that occurred (which possibly wraps a root cause exception
      */
     private void exception(Request request, Response response, Throwable exception) {
+        exception(request, response, exception, HttpServletResponse.SC_INTERNAL_SERVER_ERROR);
+    }
+
+    private void exception(Request request, Response response, Throwable exception, int errorCode) {
         request.setAttribute(RequestDispatcher.ERROR_EXCEPTION, exception);
-        response.setStatus(HttpServletResponse.SC_INTERNAL_SERVER_ERROR);
+        response.setStatus(errorCode);
         response.setError();
     }
 
