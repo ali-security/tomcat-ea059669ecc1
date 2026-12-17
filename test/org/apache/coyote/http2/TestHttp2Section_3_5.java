@@ -17,6 +17,7 @@
 package org.apache.coyote.http2;
 
 import java.io.IOException;
+import java.net.SocketTimeoutException;
 
 import org.junit.Assert;
 import org.junit.Test;
@@ -62,6 +63,48 @@ public class TestHttp2Section_3_5 extends Http2TestBase {
             // This is expected on some platforms and depends on timing. Once
             // the server closes the connection the client may see an exception
             // when trying to read the GOAWAY frame.
+        }
+    }
+
+
+    @Test
+    public void testConnectionPrefaceNotSettingsPayloadTooBig() throws Exception {
+        // Long read timeout so a server waiting for the frame payload does not close the connection during the test
+        enableHttp2(200, false, 60000, 10000, 25000, 5000, 5000);
+        configureAndStartWebApplication();
+        // Do not ACK the server settings: the ACK would precede (and invalidate) the client preface
+        openClientConnection(false, false);
+        doHttpUpgrade();
+
+        // Server settings
+        parser.readFrame();
+        Assert.assertEquals("0-Settings-[3]-[200]\n" + "0-Settings-End\n", output.getTrace());
+        output.clearTrace();
+
+        /*
+         * Send the client preface followed by a frame that is not a SETTINGS frame and is larger than the maximum frame
+         * size. The frame payload is never sent. The frame size error must be detected and the connection closed
+         * rather than the server attempting to read (and wait for) the payload because the frame was not the expected
+         * SETTINGS frame.
+         */
+        byte[] frameHeader = new byte[9];
+        ByteUtil.setThreeBytes(frameHeader, 0, ConnectionSettingsBase.DEFAULT_MAX_FRAME_SIZE + 1);
+        frameHeader[3] = FrameType.PING.getIdByte();
+        // No flags, stream 0
+        os.write(Http2Parser.CLIENT_PREFACE_START);
+        os.write(frameHeader);
+        os.flush();
+
+        // Read until the server closes the connection. Any GOAWAY frame is ignored.
+        byte[] data = new byte[1];
+        try {
+            while (true) {
+                input.fill(true, data);
+            }
+        } catch (SocketTimeoutException ste) {
+            Assert.fail("The server did not close the connection after the invalid frame");
+        } catch (IOException ioe) {
+            // Expected. The connection has been closed.
         }
     }
 }

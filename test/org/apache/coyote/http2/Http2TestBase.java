@@ -632,11 +632,22 @@ public abstract class Http2TestBase extends TomcatBaseTest {
     }
 
 
+    /*
+     * When false, the test client does not automatically acknowledge the server's SETTINGS frame.
+     */
+    private boolean autoAckSettings = true;
+
+
     protected void openClientConnection() throws IOException {
         openClientConnection(false);
     }
 
     protected void openClientConnection(boolean tls) throws IOException {
+        openClientConnection(tls, true);
+    }
+
+    protected void openClientConnection(boolean tls, boolean autoAckSettings) throws IOException {
+        this.autoAckSettings = autoAckSettings;
         SocketFactory socketFactory = tls ? TesterSupport.configureClientSsl() : SocketFactory.getDefault();
         // Open a connection
         s = socketFactory.createSocket("localhost", getPort());
@@ -1146,7 +1157,9 @@ public abstract class Http2TestBase extends TomcatBaseTest {
                 trace.append("0-Settings-Ack\n");
             } else {
                 trace.append("0-Settings-End\n");
-                sendSettings(0, true);
+                if (autoAckSettings) {
+                    sendSettings(0, true);
+                }
             }
         }
 
